@@ -1,0 +1,243 @@
+<#
+.SYNOPSIS
+    Tests delegated interactive SharePoint Online access for GNS-SPARK.
+.DESCRIPTION
+    Connects using the specified Entra application Client ID and reports:
+      - Connected web and signed-in SharePoint user / site admin flag
+      - Effective web permissions and ability to read site columns
+      - Published PnP permission guidance for Add-PnPField
+      - Token-scope diagnostic (INCONCLUSIVE when Sites.Selected is involved)
+    With -TestWrite, attempts to create two uniquely named disposable site columns:
+    a Text column and a Choice column (similar to PNSLifecycle).
+    With -RemoveTestFields, removes ONLY columns created in this run.
+
+    A negative Test-PnPConnectionPermission result is NOT treated as proof
+    of denied access for delegated Sites.Selected. Actual write operations
+    are the decisive test.
+.PARAMETER SiteUrl
+    Exact URL of the approved DEV site. If omitted, prompted interactively.
+.PARAMETER ClientId
+    Entra application (client) ID GUID. If omitted, prompted interactively.
+.PARAMETER TestWrite
+    Explicitly opt in to the disposable site-column creation tests.
+.PARAMETER RemoveTestFields
+    With -TestWrite, remove each successfully created diagnostic column.
+.EXAMPLE
+    .\Test-SPARKDelegatedAccess.ps1 -SiteUrl 'https://tenant.sharepoint.com/sites/PNSDEV' -ClientId '00000000-0000-0000-0000-000000000000'
+.EXAMPLE
+    .\Test-SPARKDelegatedAccess.ps1 -SiteUrl 'https://tenant.sharepoint.com/sites/PNSDEV' -ClientId '00000000-0000-0000-0000-000000000000' -TestWrite -RemoveTestFields
+.EXAMPLE
+    .\Test-SPARKDelegatedAccess.ps1
+.NOTES
+    Framework : GNS-SPARK
+    Prepared for : Ali Zaidi | Keenlogix Inc.
+    Version   : 1.0.2
+    Date      : 2026-12-04
+    Changelog : 1.0.2 - Treat token-only permission checks as inconclusive for
+                          Sites.Selected; test Text and Choice creation;
+                          add robust per-step results and optional prompts.
+                1.0.1 - Fixed invalid Get-PnPCurrentUser reference.
+                1.0.0 - Initial version.
+    Scope: Approved SharePoint DEV site only. No permission grants are modified.
+#>
+
+[CmdletBinding()]
+param(
+    [string]$SiteUrl,
+    [string]$ClientId,
+    [switch]$TestWrite,
+    [switch]$RemoveTestFields
+)
+
+$ErrorActionPreference = 'Stop'
+$results = [System.Collections.Generic.List[object]]::new()
+$connection = $null
+$createdFields = [System.Collections.Generic.List[string]]::new()
+$runSuffix = [guid]::NewGuid().ToString('N').Substring(0, 10)
+
+function Add-DiagnosticResult {
+    param(
+        [string]$Check,
+        [ValidateSet('PASS','FAIL','INFO','INCONCLUSIVE','SKIPPED')]
+        [string]$Status,
+        [string]$Detail
+    )
+    $results.Add([pscustomobject]@{
+        Check  = $Check
+        Status = $Status
+        Detail = $Detail
+    })
+    $color = switch ($Status) {
+        'PASS'         { 'Green' }
+        'FAIL'         { 'Red' }
+        'INCONCLUSIVE' { 'Yellow' }
+        'SKIPPED'      { 'DarkYellow' }
+        default        { 'Cyan' }
+    }
+    Write-Host "[$Status] $Check : $Detail" -ForegroundColor $color
+}
+
+function Invoke-DiagnosticCheck {
+    param([string]$Name, [scriptblock]$Action)
+    Write-Host "`n-- $Name --" -ForegroundColor Cyan
+    try {
+        & $Action
+    }
+    catch {
+        Add-DiagnosticResult -Check $Name -Status 'FAIL' -Detail $_.Exception.Message
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($SiteUrl)) {
+    $SiteUrl = Read-Host 'Enter the full PNS DEV site URL'
+}
+if ([string]::IsNullOrWhiteSpace($ClientId)) {
+    $ClientId = Read-Host 'Enter Entra App Registration Client ID (GUID)'
+}
+$SiteUrl = $SiteUrl.Trim().TrimEnd('/')
+$ClientId = $ClientId.Trim()
+
+if ($SiteUrl -notmatch '^https://[^/]+\.sharepoint\.com/sites/[^/]+(?:/.*)?$') {
+    throw 'SiteUrl must be an HTTPS SharePoint Online site URL under /sites/. Verify the intended DEV site.'
+}
+$clientGuid = [guid]::Empty
+if (-not [guid]::TryParse($ClientId, [ref]$clientGuid) -or $clientGuid -eq [guid]::Empty) {
+    throw 'ClientId must be a valid, non-empty GUID.'
+}
+if ($RemoveTestFields -and -not $TestWrite) {
+    throw '-RemoveTestFields can be used only together with -TestWrite.'
+}
+if (-not (Get-Module -ListAvailable -Name PnP.PowerShell)) {
+    throw 'PnP.PowerShell is not installed. Install the CSDS-approved version first.'
+}
+Import-Module PnP.PowerShell -ErrorAction Stop
+
+Write-Host "`nGNS-SPARK Delegated Interactive Diagnostic v1.0.2" -ForegroundColor Green
+Write-Host "Site: $SiteUrl"
+Write-Host "PnP.PowerShell version: $((Get-Module PnP.PowerShell).Version)"
+Write-Host 'Auth mode: Interactive delegated'
+Write-Host 'No changes will be made unless -TestWrite was specified.'
+
+Invoke-DiagnosticCheck 'Delegated interactive connection' {
+    $script:connection = Connect-PnPOnline -Url $SiteUrl -ClientId $ClientId -Interactive -ReturnConnection -ErrorAction Stop
+    if ($null -eq $script:connection) { throw 'Connect-PnPOnline returned no connection.' }
+    Add-DiagnosticResult 'Delegated interactive connection' 'PASS' "Connected to $($script:connection.Url)"
+}
+if ($null -eq $connection) {
+    Write-Host "`nConnection failed; subsequent checks not run." -ForegroundColor Red
+    $results | Format-Table -Wrap -AutoSize
+    return
+}
+
+Invoke-DiagnosticCheck 'Connected SharePoint web' {
+    $web = Get-PnPWeb -Connection $connection -ErrorAction Stop
+    Add-DiagnosticResult 'Connected SharePoint web' 'PASS' "$($web.Title) | $($web.Url)"
+}
+
+Invoke-DiagnosticCheck 'Current user / site administrator' {
+    $ctx = Get-PnPContext -Connection $connection -ErrorAction Stop
+    $currentUser = $ctx.Web.CurrentUser
+    $ctx.Load($currentUser)
+    $ctx.ExecuteQuery()
+    Add-DiagnosticResult 'Current user / site administrator' 'PASS' "Email=$($currentUser.Email); IsSiteAdmin=$($currentUser.IsSiteAdmin)"
+}
+
+Invoke-DiagnosticCheck 'Read site columns' {
+    $sample = @(Get-PnPField -Connection $connection -ErrorAction Stop | Select-Object -First 5)
+    Add-DiagnosticResult 'Read site columns' 'PASS' "Read successful; showing $($sample.Count) sample fields."
+    $sample | Select-Object InternalName, Title, TypeAsString | Format-Table -AutoSize
+}
+
+Invoke-DiagnosticCheck 'Effective SharePoint web permissions' {
+    $web = Get-PnPWeb -Includes EffectiveBasePermissions -Connection $connection -ErrorAction Stop
+    $perms = $web.EffectiveBasePermissions
+    $manageWeb = $perms.Has([Microsoft.SharePoint.Client.PermissionKind]::ManageWeb)
+    $manageLists = $perms.Has([Microsoft.SharePoint.Client.PermissionKind]::ManageLists)
+    Add-DiagnosticResult 'Effective SharePoint web permissions' 'PASS' "ManageWeb=$manageWeb; ManageLists=$manageLists (reported by SharePoint; not an app-grant test)."
+}
+
+Invoke-DiagnosticCheck 'PnP Add-PnPField permission reference' {
+    if (Get-Command Get-PnPCommandPermission -ErrorAction SilentlyContinue) {
+        $required = Get-PnPCommandPermission -CommandName Add-PnPField -ErrorAction Stop
+        $required | Format-List *
+        Add-DiagnosticResult 'PnP Add-PnPField permission reference' 'INFO' 'PnP published permission metadata displayed above.'
+    }
+    else {
+        Add-DiagnosticResult 'PnP Add-PnPField permission reference' 'SKIPPED' 'Get-PnPCommandPermission not available in this installed PnP version.'
+    }
+}
+
+Write-Host "`n-- Token-scope permission diagnostic (non-decisive) --" -ForegroundColor Cyan
+if (Get-Command Test-PnPConnectionPermission -ErrorAction SilentlyContinue) {
+    try {
+        $tokenResult = Test-PnPConnectionPermission -CommandName Add-PnPField -Connection $connection -ErrorAction Stop
+        Add-DiagnosticResult 'Token-scope test for Add-PnPField' 'INCONCLUSIVE' "Result=$tokenResult. Does NOT evaluate Sites.Selected site grants or effective site rights."
+    }
+    catch {
+        Add-DiagnosticResult 'Token-scope test for Add-PnPField' 'INCONCLUSIVE' "Reported: $($_.Exception.Message). This is not proof that Sites.Selected denies access."
+    }
+}
+else {
+    Add-DiagnosticResult 'Token-scope test for Add-PnPField' 'SKIPPED' 'Test-PnPConnectionPermission not available.'
+}
+
+if ($TestWrite) {
+    Write-Host "`n-- Disposable site-column write tests --" -ForegroundColor Cyan
+    $testColumns = @(
+        [pscustomobject]@{Name = "SPARKText$runSuffix"; Type = 'Text'; Display = "SPARK Diagnostic Text $runSuffix" },
+        [pscustomobject]@{Name = "SPARKChoice$runSuffix"; Type = 'Choice'; Display = "SPARK Diagnostic Choice $runSuffix" }
+    )
+    foreach ($test in $testColumns) {
+        $checkName = "Create $($test.Type) site column"
+        try {
+            $fieldArgs = @{
+                InternalName = $test.Name
+                DisplayName  = $test.Display
+                Type         = $test.Type
+                Group        = 'GNS-SPARK Diagnostics'
+                Connection   = $connection
+                ErrorAction  = 'Stop'
+            }
+            if ($test.Type -eq 'Choice') {
+                $fieldArgs['Choices'] = @('Program Only','Transition to Operations','Living Operational','Archive Candidate')
+            }
+            Add-PnPField @fieldArgs | Out-Null
+            $createdFields.Add($test.Name)
+            $created = Get-PnPField -Identity $test.Name -Connection $connection -ErrorAction Stop
+            Add-DiagnosticResult $checkName 'PASS' "Created and verified $($created.InternalName)."
+        }
+        catch {
+            Add-DiagnosticResult $checkName 'FAIL' $_.Exception.Message
+        }
+    }
+    if ($RemoveTestFields) {
+        foreach ($name in $createdFields) {
+            try {
+                Remove-PnPField -Identity $name -Force -Connection $connection -ErrorAction Stop
+                Add-DiagnosticResult "Remove test field $name" 'PASS' 'Deleted test field created by this run.'
+            }
+            catch {
+                Add-DiagnosticResult "Remove test field $name" 'FAIL' "Cleanup failed. Field may remain: $($_.Exception.Message)"
+            }
+        }
+    }
+    elseif ($createdFields.Count -gt 0) {
+        Add-DiagnosticResult 'Cleanup' 'INFO' "Test fields left in DEV: $($createdFields -join ', '). Remove only after checking their identity."
+    }
+}
+else {
+    Add-DiagnosticResult 'Write test' 'SKIPPED' 'No site columns created. Rerun with -TestWrite -RemoveTestFields to test writes.'
+}
+
+Write-Host "`n======== Diagnostic Summary ========" -ForegroundColor Cyan
+$results | Format-Table Check, Status, Detail -Wrap -AutoSize
+Write-Host "`nInterpretation:" -ForegroundColor Cyan
+Write-Host '- If Text AND Choice succeed: delegated site-column writes work; inspect GNS-SPARK parameter handling.'
+Write-Host '- If BOTH fail Unauthorized: check SharePoint delegated Sites.Selected permission, consent and selected-site grant.'
+Write-Host '- If Text succeeds and Choice fails: investigate Add-PnPField Choice parameters and PnP version.'
+Write-Host '- A missing AllSites.Write in token-only diagnostics does not alone prove that Sites.Selected access is invalid.'
+
+$writeFailures = @($results | Where-Object { $_.Status -eq 'FAIL' }).Count
+if ($writeFailures -gt 0) {
+    Write-Warning "$writeFailures diagnostic check(s) failed. Review FAIL entries above."
+}
