@@ -1,0 +1,84 @@
+﻿<#
+.SYNOPSIS
+    Create approved site columns in specified SharePoint field groups.
+.DESCRIPTION
+    Reads 05 Site Columns and 06 Choice Values. Existing fields are reused and type mismatches fail closed.
+    Managed Metadata fields reference an existing term set; this script never creates tenant taxonomy.
+.PARAMETER Config
+    Validated workbook tables.
+.PARAMETER Connection
+    Active PnP connection from controller.
+.EXAMPLE
+    Set-SiteColumns -Config $config -Connection $connection
+.NOTES
+    GNS-SPARK | Author: Ali Zaidi, Keenlogix Inc. (solution owner); AI-assisted initial draft
+    Version: 0.1.2 | Created: 2026-12-04 | Modified: 2026-12-04
+    Changelog: 0.1.2 2026-12-04 Harden Choice lookup; report field-key diagnostics.
+    Changelog: 0.1.0 2026-12-04 Initial implementation.
+    Reference: Docs/SDF-Configuration-Guide.md
+#>
+function Set-SiteColumns {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config,[Parameter(Mandatory)]$Connection)
+    $rows=@(Get-SPARKRows $Config '05 Site Columns' -EnabledOnly)
+    $termSets=Get-SPARKMap (Get-SPARKRows $Config '03 Term Sets') 'TermSetKey'
+    $supported=@('Text','Note','Choice','MultiChoice','DateTime','Boolean','Number','Currency','URL','User','Taxonomy','TaxonomyMulti')
+
+    # Build a choice lookup once, using the same approved/enabled data read from Excel.
+    # Explicit iteration avoids pipeline-scoping issues and preserves every row.
+    $choicesByField = @{}
+    $allChoiceRows = @($Config['06 Choice Values'])
+    foreach ($choiceRow in $allChoiceRows) {
+        if ($null -eq $choiceRow -or -not (Test-SPARKEnabled $choiceRow)) { continue }
+        $key = ([string]$choiceRow.FieldKey).Trim()
+        $label = ([string]$choiceRow.ChoiceLabel).Trim()
+        if ([string]::IsNullOrWhiteSpace($key) -or [string]::IsNullOrWhiteSpace($label)) { continue }
+        if (-not $choicesByField.ContainsKey($key)) {
+            $choicesByField[$key] = [System.Collections.Generic.List[object]]::new()
+        }
+        $choicesByField[$key].Add($choiceRow)
+    }
+    for($i=0;$i -lt $rows.Count;$i++){
+        $r=$rows[$i]; $name=[string]$r.InternalName
+        Write-Progress -Id 1 -ParentId 0 -Activity 'Site Columns' -Status $name -PercentComplete ([int](($i+1)*100/[Math]::Max(1,$rows.Count)))
+        if($r.FieldType -notin $supported){throw "Field '$name' has unsupported FieldType '$($r.FieldType)'"}
+        $existing=Get-PnPField -Identity $name -Connection $Connection -ErrorAction SilentlyContinue
+        if($existing){
+            $actual=[string]$existing.TypeAsString
+            if($r.FieldType -eq 'Taxonomy' -or $r.FieldType -eq 'TaxonomyMulti'){
+                if($actual -notmatch 'TaxonomyFieldType'){throw "Field '$name' exists as $actual; expected Taxonomy."}
+            } elseif($actual -ne [string]$r.FieldType){ throw "Field '$name' exists as $actual, expected $($r.FieldType). Manual reconciliation required." }
+            $script:SparkCounts.Unchanged++;continue
+        }
+        if($r.Action -eq 'ReferenceExisting'){throw "Required existing site column '$name' was not found."}
+        $args=@{ DisplayName=[string]$r.DisplayName;InternalName=$name;Group=[string]$r.FieldGroup;Connection=$Connection;ErrorAction='Stop' }
+        if($r.FieldGuid){$args.Id=[guid]$r.FieldGuid}
+        if($r.FieldType -match '^Taxonomy'){
+            $ts=$termSets[[string]$r.TermSetKey]
+            if(-not $ts){throw "Term set missing for '$name'"}
+            if($ts.TermSetGuid){ $args.TaxonomyItemId=[guid]$ts.TermSetGuid }
+            elseif($ts.GroupName -and $ts.TermSetName){ $args.TermSetPath="$( $ts.GroupName )|$( $ts.TermSetName )" }
+            else{throw "Managed metadata field '$name' requires approved existing term set GUID or group/path."}
+            if($r.FieldType -eq 'TaxonomyMulti'){ $args.MultiValue=$true }
+            $operation={Add-PnPTaxonomyField @args}
+        } else {
+            $args.Type=[string]$r.FieldType
+            if($r.FieldType -in @('Choice','MultiChoice')){
+                $fieldKey = ([string]$r.FieldKey).Trim()
+                $values = @()
+                if ($choicesByField.ContainsKey($fieldKey)) {
+                    $values = @($choicesByField[$fieldKey] | Sort-Object -Property SortOrder | ForEach-Object { [string]$_.ChoiceLabel })
+                }
+                if ($values.Count -eq 0) {
+                    $availableKeys = ($choicesByField.Keys | Sort-Object) -join ', '
+                    throw "Choice field '$name' (FieldKey='$fieldKey') has no enabled choice values. Check the running SDF and '06 Choice Values' tab. Available choice FieldKeys: [$availableKeys]"
+                }
+                Write-SPARKLog INFO 'SiteColumns' "Resolved $($values.Count) Choice values for $name ($fieldKey)."
+                $args.Choices = [string[]]$values
+            }
+            $operation={Add-PnPField @args}
+        }
+        Invoke-SPARKChange -Component 'SiteColumns' -Name $name -Operation $operation
+    }
+    Write-Progress -Id 1 -ParentId 0 -Activity 'Site Columns' -Completed
+}
