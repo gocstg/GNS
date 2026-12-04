@@ -1,0 +1,103 @@
+<#
+.SYNOPSIS
+    Unblocks files in a specified folder.
+
+.DESCRIPTION
+    Removes the Windows Mark of the Web (Zone.Identifier)
+    from files in the specified directory.
+
+    Supports recursive processing, WhatIf preview,
+    progress reporting, and error handling.
+
+.NOTES
+    Framework : GNS-SPARK
+    Author    : Ali Zaidi | Keenlogix Inc.
+    Version   : 1.0.0
+    Created   : 2026-12-04
+
+.CHANGELOG
+    1.0.0 | 2026-12-04 | Initial version
+
+.EXAMPLE
+    .\Unblock-Files.ps1 -FolderPath "C:\GNS-SPARK"
+
+.EXAMPLE
+    .\Unblock-Files.ps1 -FolderPath "C:\GNS-SPARK" -Recurse
+
+.EXAMPLE
+    .\Unblock-Files.ps1 -FolderPath "C:\GNS-SPARK" -Recurse -WhatIf
+#>
+
+[CmdletBinding(SupportsShouldProcess = $true)]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$FolderPath,
+
+    [switch]$Recurse
+)
+
+$ErrorActionPreference = 'Stop'
+
+try {
+    # Validate folder
+    $FolderPath = (Resolve-Path -LiteralPath $FolderPath -ErrorAction Stop).Path
+
+    if (-not (Test-Path -LiteralPath $FolderPath -PathType Container)) {
+        throw "The specified path is not a folder."
+    }
+
+    Write-Host "`nGNS-SPARK File Unblock Utility" -ForegroundColor Cyan
+    Write-Host "Folder: $FolderPath"
+    Write-Host "Recursive: $Recurse"
+    Write-Host "----------------------------------------"
+
+    # Retrieve files
+    $files = @(
+        Get-ChildItem -LiteralPath $FolderPath `
+            -File -Recurse:$Recurse -Force -ErrorAction Stop
+    )
+
+    $total = $files.Count
+    $processed = 0
+    $failed = 0
+    $previewed = 0
+
+    if ($total -eq 0) {
+        Write-Host "No files found." -ForegroundColor Yellow
+        return
+    }
+
+    foreach ($file in $files) {
+        $percent = [int](($processed + $failed + $previewed) / $total * 100)
+
+        Write-Progress `
+            -Activity "Unblocking files" `
+            -Status "$($file.Name)" `
+            -PercentComplete $percent
+
+        try {
+            if ($PSCmdlet.ShouldProcess($file.FullName, "Unblock file")) {
+                Unblock-File -LiteralPath $file.FullName -ErrorAction Stop
+                $processed++
+            }
+            else {
+                $previewed++
+            }
+        }
+        catch {
+            $failed++
+            Write-Warning "Failed: $($file.FullName) - $($_.Exception.Message)"
+        }
+    }
+
+    Write-Progress -Activity "Unblocking files" -Completed
+
+    Write-Host "`nOperation Summary" -ForegroundColor Cyan
+    Write-Host "Files found : $total"
+    Write-Host "Unblocked   : $processed" -ForegroundColor Green
+    Write-Host "Previewed   : $previewed"
+    Write-Host "Failed      : $failed" -ForegroundColor $(if ($failed) { 'Red' } else { 'Gray' })
+}
+catch {
+    Write-Error "Unblock operation failed: $($_.Exception.Message)"
+}
