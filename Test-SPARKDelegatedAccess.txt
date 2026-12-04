@@ -1,0 +1,147 @@
+<#
+.SYNOPSIS
+    Diagnoses GNS-SPARK delegated interactive SharePoint permissions.
+.DESCRIPTION
+    Connects using the specified Entra app Client ID, checks site and user context,
+    examines PnP cmdlet permission metadata, and optionally creates a disposable
+    SharePoint site column. Does not change application permissions or site access.
+.PARAMETER SiteUrl
+    Exact SharePoint Online DEV site URL.
+.PARAMETER ClientId
+    Entra app registration (application) Client ID GUID.
+.PARAMETER TestWrite
+    Opt in to creating a disposable Text site column.
+.PARAMETER RemoveTestField
+    After a successful test, remove only the newly created diagnostic field.
+.EXAMPLE
+    .\Test-SPARKDelegatedAccess.ps1 -SiteUrl 'https://tenant.sharepoint.com/sites/PNSDEV' -ClientId '00000000-0000-0000-0000-000000000000'
+.EXAMPLE
+    .\Test-SPARKDelegatedAccess.ps1 -SiteUrl 'https://tenant.sharepoint.com/sites/PNSDEV' -ClientId '00000000-0000-0000-0000-000000000000' -TestWrite -RemoveTestField
+.NOTES
+    Framework : GNS-SPARK
+    Author    : Ali Zaidi | Keenlogix Inc. (prepared with ChatGPT assistance)
+    Version   : 1.0.0
+    Created   : 2026-12-04
+    Changelog : 1.0.0 - Initial diagnostic version.
+    Run against an approved DEV site. No credentials are recorded.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)]
+    [ValidateNotNullOrEmpty()]
+    [string]$SiteUrl,
+
+    [Parameter(Mandatory=$true)]
+    [ValidatePattern('^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$')]
+    [string]$ClientId,
+
+    [switch]$TestWrite,
+    [switch]$RemoveTestField
+)
+
+$ErrorActionPreference = 'Stop'
+$results = [System.Collections.Generic.List[object]]::new()
+$connection = $null
+$createdByThisRun = $false
+$fieldName = 'SPARKDiag' + [guid]::NewGuid().ToString('N').Substring(0,12)
+
+function Write-Step {
+    param([string]$Name, [scriptblock]$Action)
+    Write-Host "`n=== $Name ===" -ForegroundColor Cyan
+    try {
+        & $Action
+        $results.Add([pscustomobject]@{Step=$Name; Result='PASS'; Detail='Completed'})
+    }
+    catch {
+        $message = $_.Exception.Message
+        Write-Warning "$Name failed: $message"
+        $results.Add([pscustomobject]@{Step=$Name; Result='FAIL'; Detail=$message})
+    }
+}
+
+if (-not (Get-Module -ListAvailable -Name PnP.PowerShell)) {
+    throw 'PnP.PowerShell is not installed. Install the approved version before running.'
+}
+Import-Module PnP.PowerShell -ErrorAction Stop
+Write-Host 'GNS-SPARK Delegated Access Diagnostic v1.0.0' -ForegroundColor Green
+Write-Host "Site: $SiteUrl"
+Write-Host "PnP.PowerShell: $((Get-Module PnP.PowerShell).Version)"
+
+Write-Step 'Delegated interactive connection' {
+    $script:connection = Connect-PnPOnline -Url $SiteUrl -ClientId $ClientId -Interactive -ReturnConnection -ErrorAction Stop
+    if ($null -eq $script:connection) { throw 'Connect-PnPOnline returned no connection.' }
+    Write-Host "Connected URL: $($script:connection.Url)"
+}
+if ($null -eq $connection) {
+    Write-Host 'Connection could not be established. Stopping further diagnostics.' -ForegroundColor Red
+    $results | Format-Table -AutoSize
+    exit 1
+}
+
+Write-Step 'Connected web' {
+    Get-PnPWeb -Connection $connection -ErrorAction Stop | Select-Object Title, Url | Format-List
+}
+Write-Step 'Current user and site administrator flag' {
+    Get-PnPCurrentUser -Connection $connection -ErrorAction Stop |
+        Select-Object LoginName, Email, IsSiteAdmin | Format-List
+}
+Write-Step 'Read sample site columns' {
+    Get-PnPField -Connection $connection -ErrorAction Stop |
+        Select-Object -First 5 InternalName, Title, TypeAsString | Format-Table -AutoSize
+}
+Write-Step 'Effective site permissions' {
+    $web = Get-PnPWeb -Includes EffectiveBasePermissions -Connection $connection -ErrorAction Stop
+    $perms = $web.EffectiveBasePermissions
+    [pscustomobject]@{
+        ManageWeb = $perms.Has([Microsoft.SharePoint.Client.PermissionKind]::ManageWeb)
+        ManageLists = $perms.Has([Microsoft.SharePoint.Client.PermissionKind]::ManageLists)
+    } | Format-List
+}
+Write-Step 'PnP permissions documented for Add-PnPField' {
+    if (Get-Command Get-PnPCommandPermission -ErrorAction SilentlyContinue) {
+        Get-PnPCommandPermission -CommandName Add-PnPField -ErrorAction Stop | Format-List *
+    }
+    else { Write-Host 'Get-PnPCommandPermission not available in installed version.' }
+}
+Write-Step 'Connection permission diagnostic for Add-PnPField' {
+    if (Get-Command Test-PnPConnectionPermission -ErrorAction SilentlyContinue) {
+        $testResult = Test-PnPConnectionPermission -CommandName Add-PnPField -Connection $connection -ErrorAction Stop
+        Write-Host "Token/API permission test result: $testResult"
+        Write-Host 'Note: This does not independently verify the selected-site grant or effective SharePoint rights.'
+    }
+    else { Write-Host 'Test-PnPConnectionPermission not available in installed version.' }
+}
+
+if ($TestWrite) {
+    Write-Step 'Create disposable Text site column' {
+        # Unique field name avoids modifying or deleting a pre-existing field.
+        Add-PnPField -DisplayName "SPARK Diagnostic $fieldName" `
+            -InternalName $fieldName -Type Text -Group 'GNS-SPARK Diagnostics' `
+            -Connection $connection -ErrorAction Stop | Out-Null
+        $script:createdByThisRun = $true
+        Write-Host "Created diagnostic site column: $fieldName" -ForegroundColor Green
+    }
+    if ($createdByThisRun) {
+        Write-Step 'Verify disposable site column' {
+            Get-PnPField -Identity $fieldName -Connection $connection -ErrorAction Stop |
+                Select-Object InternalName, Title, Group | Format-List
+        }
+        if ($RemoveTestField) {
+            Write-Step 'Remove diagnostic site column created in this run' {
+                Remove-PnPField -Identity $fieldName -Force -Connection $connection -ErrorAction Stop
+                Write-Host "Removed: $fieldName" -ForegroundColor Green
+            }
+        }
+        else {
+            Write-Host "Diagnostic column remains: $fieldName (use Remove-PnPField manually only after verifying its identity)." -ForegroundColor Yellow
+        }
+    }
+}
+else {
+    Write-Host "`nNo write test performed. Add -TestWrite to test creation of a disposable site column." -ForegroundColor Yellow
+}
+
+Write-Host "`n=== Summary ===" -ForegroundColor Cyan
+$results | Format-Table Step, Result, Detail -Wrap -AutoSize
+Write-Host 'If read checks work but the write test is unauthorized, verify SharePoint delegated scopes, consent, and the exact connection identity with the CSDS administrator.'
+if (@($results | Where-Object Result -eq 'FAIL').Count -gt 0) { exit 1 }
