@@ -1,0 +1,160 @@
+﻿<#
+.SYNOPSIS
+    Create approved site columns in specified SharePoint field groups.
+.DESCRIPTION
+    Reads 05 Site Columns and 06 Choice Values. Existing fields are reused and type mismatches fail closed.
+    Managed Metadata fields reference an existing term set; this script never creates tenant taxonomy.
+.PARAMETER Config
+    Validated workbook tables.
+.PARAMETER Connection
+    Active PnP connection from controller.
+.EXAMPLE
+    Set-SiteColumns -Config $config -Connection $connection
+.NOTES
+    GNS-SPARK | Author: Ali Zaidi, Keenlogix Inc. (solution owner); AI-assisted initial draft
+    Version: 0.2.3 | Created: 2026-12-04 | Modified: 2026-12-08
+    Changelog: 0.2.3 2026-12-08 Load site fields once and inspect by internal name, fail closed on lookup errors, log decision path.
+    Changelog: 0.2.0 2026-12-04 Consolidated security/syntax/preview validation and release packaging.
+    Changelog: 0.1.5 2026-12-04 Build ordinary field definitions with XmlDocument and Add-PnPFieldFromXml; preserve XML-sensitive labels/group/choice values.
+    Changelog: 0.1.3 2026-12-04 Avoid automatic $args and capture deferred operation parameters.
+    Changelog: 0.1.2 2026-12-04 Harden Choice lookup; report field-key diagnostics.
+    Changelog: 0.1.0 2026-12-04 Initial implementation.
+    Reference: Docs/SDF-Configuration-Guide.md
+#>
+function Set-SiteColumns {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][hashtable]$Config,[Parameter(Mandatory)]$Connection)
+    $rows=@(Get-SPARKRows $Config '05 Site Columns' -EnabledOnly)
+    $termSets=Get-SPARKMap (Get-SPARKRows $Config '03 Term Sets') 'TermSetKey'
+    $supported=@('Text','Note','Choice','MultiChoice','DateTime','Boolean','Number','Currency','URL','User','Taxonomy','TaxonomyMulti')
+
+    # Build a choice lookup once, using the same approved/enabled data read from Excel.
+    # Explicit iteration avoids pipeline-scoping issues and preserves every row.
+    $choicesByField = @{}
+    $allChoiceRows = @($Config['06 Choice Values'])
+    foreach ($choiceRow in $allChoiceRows) {
+        if ($null -eq $choiceRow -or -not (Test-SPARKEnabled $choiceRow)) { continue }
+        $key = ([string]$choiceRow.FieldKey).Trim()
+        $label = ([string]$choiceRow.ChoiceLabel).Trim()
+        if ([string]::IsNullOrWhiteSpace($key) -or [string]::IsNullOrWhiteSpace($label)) { continue }
+        if (-not $choicesByField.ContainsKey($key)) {
+            $choicesByField[$key] = [System.Collections.Generic.List[object]]::new()
+        }
+        $choicesByField[$key].Add($choiceRow)
+    }
+    # Retrieve fields in one operation. A failed inventory is a fatal error, never
+    # an indication that a requested field is missing. Avoid Get-PnPField -Identity
+    # with ErrorAction SilentlyContinue, which can conceal a real lookup failure.
+    try {
+        $existingFields = @(Get-PnPField -Connection $Connection -ErrorAction Stop)
+        if ($existingFields.Count -eq 0) {
+            throw 'SharePoint returned no site fields; refusing to assume the site is empty.'
+        }
+        Write-SPARKLog INFO 'SiteColumns' "Loaded $($existingFields.Count) site fields for existence checks."
+    }
+    catch {
+        throw "Cannot enumerate existing site fields; no changes attempted. $($_.Exception.Message)"
+    }
+    for($i=0;$i -lt $rows.Count;$i++){
+        $r=$rows[$i]; $name=[string]$r.InternalName
+        Write-Progress -Id 1 -ParentId 0 -Activity 'Site Columns' -Status $name -PercentComplete ([int](($i+1)*100/[Math]::Max(1,$rows.Count)))
+        if($r.FieldType -notin $supported){throw "Field '$name' has unsupported FieldType '$($r.FieldType)'"}
+        $matches = @($existingFields | Where-Object {
+            $_ -and ([string]$_.InternalName -eq $name)
+        })
+        if ($matches.Count -gt 1) {
+            throw "Multiple site fields matched internal name '$name'. Manual investigation required."
+        }
+        $existing = if ($matches.Count -eq 1) { $matches[0] } else { $null }
+        Write-SPARKLog INFO 'SiteColumns' "$name : $(if ($existing) { 'Found existing field' } else { 'Missing; creation required' })"
+        if($null -ne $existing){
+            $actual=[string]$existing.TypeAsString
+            if($r.FieldType -eq 'Taxonomy' -or $r.FieldType -eq 'TaxonomyMulti'){
+                if($actual -notmatch 'TaxonomyFieldType'){throw "Field '$name' exists as $actual; expected Taxonomy."}
+            } elseif($actual -ne [string]$r.FieldType){ throw "Field '$name' exists as $actual, expected $($r.FieldType). Manual reconciliation required." }
+            Write-SPARKLog INFO 'SiteColumns' "$name : Reusing field $($existing.Id) ($actual)."
+            $script:SparkCounts.Unchanged++;continue
+        }
+        if($r.Action -eq 'ReferenceExisting'){throw "Required existing site column '$name' was not found."}
+        if($r.FieldType -match '^Taxonomy'){
+            # Managed Metadata provisioning is delegated to the PnP taxonomy cmdlet.
+            # Its group/name handling must be integration-tested independently.
+            $ts=$termSets[[string]$r.TermSetKey]
+            if(-not $ts){throw "Term set missing for '$name'"}
+            $sparkParams=@{ DisplayName=[string]$r.DisplayName;InternalName=$name;Group=[string]$r.FieldGroup;Connection=$Connection;ErrorAction='Stop' }
+            if($r.FieldGuid){$sparkParams.Id=[guid]$r.FieldGuid}
+            if($ts.TermSetGuid){ $sparkParams.TaxonomyItemId=[guid]$ts.TermSetGuid }
+            elseif($ts.GroupName -and $ts.TermSetName){ $sparkParams.TermSetPath="$($ts.GroupName)|$($ts.TermSetName)" }
+            else{throw "Managed metadata field '$name' requires approved existing term set GUID or group/path."}
+            if($r.FieldType -eq 'TaxonomyMulti'){$sparkParams.MultiValue=$true}
+            $operation={Add-PnPTaxonomyField @sparkParams}.GetNewClosure()
+        } else {
+            # Do not interpolate SDF values into XML strings or pre-encode them.
+            # XmlDocument.SetAttribute / InnerText safely escape &, <, quotes etc.
+            # This avoids Add-PnPField's version-dependent internal XML generation.
+            $xml = [System.Xml.XmlDocument]::new()
+            $fieldNode = $xml.CreateElement('Field')
+            [void]$xml.AppendChild($fieldNode)
+            $fieldNode.SetAttribute('Type', [string]$r.FieldType)
+            $fieldNode.SetAttribute('Name', $name)
+            $fieldNode.SetAttribute('StaticName', $name)
+            $fieldNode.SetAttribute('DisplayName', [string]$r.DisplayName)
+            $fieldNode.SetAttribute('Group', [string]$r.FieldGroup)
+            $fieldNode.SetAttribute('Required', 'FALSE')
+            if(-not [string]::IsNullOrWhiteSpace([string]$r.Description)){
+                $fieldNode.SetAttribute('Description', [string]$r.Description)
+            }
+            if($r.FieldGuid){
+                $fieldNode.SetAttribute('ID', '{' + ([guid]$r.FieldGuid).ToString() + '}')
+            }
+            if($r.FieldType -in @('Choice','MultiChoice')){
+                $fieldKey = ([string]$r.FieldKey).Trim()
+                $values = @()
+                if($choicesByField.ContainsKey($fieldKey)){
+                    $values = @($choicesByField[$fieldKey] | Sort-Object -Property SortOrder | ForEach-Object { [string]$_.ChoiceLabel })
+                }
+                if($values.Count -eq 0){
+                    $availableKeys=($choicesByField.Keys | Sort-Object) -join ', '
+                    throw "Choice field '$name' (FieldKey='$fieldKey') has no enabled choice values. Available keys: [$availableKeys]"
+                }
+                $choicesNode = $xml.CreateElement('CHOICES')
+                [void]$fieldNode.AppendChild($choicesNode)
+                foreach($choice in $values){
+                    $choiceNode = $xml.CreateElement('CHOICE')
+                    $choiceNode.InnerText = [string]$choice
+                    [void]$choicesNode.AppendChild($choiceNode)
+                }
+                Write-SPARKLog INFO 'SiteColumns' "Resolved $($values.Count) Choice values for $name ($fieldKey)."
+            }
+            if($r.FieldType -eq 'DateTime'){$fieldNode.SetAttribute('Format','DateOnly')}
+            if($r.FieldType -eq 'User'){$fieldNode.SetAttribute('UserSelectionMode','PeopleOnly')}
+            if($r.FieldType -eq 'Note'){$fieldNode.SetAttribute('NumLines','6')}
+            if($r.FieldType -eq 'URL'){$fieldNode.SetAttribute('Format','Hyperlink')}
+            # Reparse what will be sent to SharePoint, before -WhatIf or deployment.
+            $schema = $xml.OuterXml
+            $testDocument = [System.Xml.XmlDocument]::new()
+            $testDocument.LoadXml($schema)
+            $sparkParams = @{FieldXml=$schema;Connection=$Connection;ErrorAction='Stop'}
+            $operation={Add-PnPFieldFromXml @sparkParams}.GetNewClosure()
+        }
+        Invoke-SPARKChange -Component 'SiteColumns' -Name $name -Operation $operation
+        if (-not $script:SparkPreviewOnly) {
+            # Refresh the inventory only after a successful create, so later rows see it.
+            # If verification fails, stop rather than blindly attempt another creation.
+            try {
+                $existingFields = @(Get-PnPField -Connection $Connection -ErrorAction Stop)
+                $created = @($existingFields | Where-Object {
+                    $_ -and ([string]$_.InternalName -eq $name)
+                })
+                if ($created.Count -ne 1) {
+                    throw "Field '$name' not found uniquely after creation (matches=$($created.Count))."
+                }
+                Write-SPARKLog OK 'SiteColumns' "$name : Verified after creation."
+            }
+            catch {
+                throw "Field '$name' post-creation verification failed: $($_.Exception.Message)"
+            }
+        }
+    }
+    Write-Progress -Id 1 -ParentId 0 -Activity 'Site Columns' -Completed
+}
