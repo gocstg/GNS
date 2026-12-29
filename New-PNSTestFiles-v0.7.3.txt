@@ -1,0 +1,146 @@
+#requires -Version 7.4
+[CmdletBinding()]
+param([string]$SiteUrl,[string]$ClientId,[switch]$AllFolders,[switch]$Apply,
+ [string]$ConfirmSiteUrl,[string]$DefaultOwner,[switch]$ValidateOnly,
+ [string]$Manifest=(Join-Path $PSScriptRoot 'PNS-Test-Document-Manifest.xlsx'))
+$ErrorActionPreference='Stop'
+Import-Module ImportExcel
+$plan=Get-Content (Join-Path $PSScriptRoot 'Plan.json') -Raw | ConvertFrom-Json
+$lookup=@{}
+foreach($p in $plan.rows){$lookup[$p.values[3]]=$p}
+Write-Host "PNS v0.7.3 - File only. New folders inherit parent access."
+function Get-Destination($list,$p){
+ $parent=$list.RootFolder
+ foreach($j in 1,2){
+  $name=$p.values[$j]
+  if(!$name){break}
+  $ctx.Load($parent.Folders);$ctx.ExecuteQuery()
+  $child=$parent.Folders | Where-Object Name -eq $name | Select-Object -First 1
+  if(!$child){
+   Write-Host "Missing folder $($parent.ServerRelativeUrl)/$name"
+   if(!$Apply){return}
+   $child=$parent.Folders.Add($name);$ctx.Load($child);$ctx.ExecuteQuery()
+  }
+  $parent=$child
+ }
+ return $parent
+}
+function Read-Terms($list,$fieldName){
+ $field=Get-PnPField -List $list.Id -Identity $fieldName -Connection $conn
+ $xml=[xml]$field.SchemaXml
+ $guid=($xml.SelectSingleNode("//*[local-name()='Property'][*[local-name()='Name']='TermSetId']/*[local-name()='Value']")).InnerText
+ if(!$guid){throw "Missing term set ID for $fieldName"}
+ $session=[Microsoft.SharePoint.Client.Taxonomy.TaxonomySession]::GetTaxonomySession($ctx)
+ $store=$session.GetDefaultSiteCollectionTermStore()
+ $terms=$store.GetTermSet([guid]$guid).GetAllTerms()
+ $ctx.Load($terms);$ctx.ExecuteQuery()
+ $map=@{}
+ foreach($term in $terms){
+  if($term.IsDeprecated){continue}
+  $label=($term.Name -replace '＆','&' -replace '／','/').Trim()
+  if($map.ContainsKey($label)){throw "Duplicate term $label"}
+  $map[$label]=$term
+ }
+ return $map
+}
+$book=Open-ExcelPackage -Path (Resolve-Path -LiteralPath $Manifest).Path
+try{
+ $sheet=$book.Workbook.Worksheets['Test Documents']
+ if(!$sheet -or $sheet.Dimension.End.Row -ne 90){throw 'Expected the 89-row v0.7.0 manifest.'}
+ foreach($j in 1..12){if($sheet.Cells[1,$j].Text -cne $plan.headers[$j-1]){throw "Wrong header in column $j"}}
+ $seen=@{};$todo=@()
+ foreach($i in 2..90){
+  $name=$sheet.Cells[$i,4].Text
+  $p=$lookup[$name]
+  if(!$p -or $seen[$name]){throw "Invalid or duplicate filename at row $i"}
+  $seen[$name]=$true
+  foreach($j in 1..9){if($sheet.Cells[$i,$j].Text -cne [string]$p.values[$j-1]){throw "Plan mismatch at row $i column $j"}}
+  $path=Join-Path $PSScriptRoot "Documents/$name"
+  if(!(Test-Path -LiteralPath $path)){throw "Missing $path"}
+  $choice=$sheet.Cells[$i,11].Text.Trim()
+  if($choice -notin @('','Yes','No')){throw "Invalid decision row $i"}
+  if($choice -eq 'Yes' -or ($AllFolders -and !$choice)){
+   $todo+=[pscustomobject]@{Index=$i;Plan=$p;Owner=$sheet.Cells[$i,10].Text.Trim();Path=$path}
+  }
+ }
+ Write-Host "Validated 89 rows. Selected $($todo.Count)."
+ if($ValidateOnly -or !$todo.Count){return}
+ if($SiteUrl -notmatch '^https://[a-zA-Z0-9-]+\.sharepoint\.com/(sites|teams)/[\w-]+/?$' -or !$ClientId){throw 'Specify the DEV SiteUrl and ClientId.'}
+ if($Apply -and (!$ConfirmSiteUrl -or $ConfirmSiteUrl.TrimEnd('/') -ne $SiteUrl.TrimEnd('/'))){throw 'Supply matching -ConfirmSiteUrl to apply.'}
+ Import-Module PnP.PowerShell
+ $conn=Connect-PnPOnline -Url $SiteUrl -ClientId $ClientId -Interactive -ReturnConnection
+ $ctx=Get-PnPContext -Connection $conn
+ $caller=$ctx.Web.CurrentUser;$ctx.Load($caller);$ctx.Load($ctx.Web);$ctx.ExecuteQuery()
+ if($ctx.Web.Url.TrimEnd('/') -ne $SiteUrl.TrimEnd('/')){throw 'Connected URL mismatch'}
+ $cache=@{}
+ $libraries=@(Get-PnPList -Includes RootFolder,BaseTemplate,Hidden -Connection $conn -ErrorAction Stop | Where-Object {$_.BaseTemplate -eq 101 -and !$_.Hidden})
+ foreach($r in $todo){
+  $p=$r.Plan;$title=$p.values[0]
+  if($cache.ContainsKey($title)){continue}
+  $byTitle=@($libraries | Where-Object {$_.Title -eq $title})
+  $byUrl=@($libraries | Where-Object {($_.RootFolder.ServerRelativeUrl.TrimEnd('/') -split '/')[-1] -eq $p.segment})
+  if($byTitle.Count -ne 1 -or ($byUrl.Count -and ($byUrl.Count -ne 1 -or $byUrl[0].Id -ne $byTitle[0].Id))){
+   $reason="Library missing, inaccessible or ambiguous: $title (expected URL segment $($p.segment))"
+   if($byUrl.Count){$reason+=". Actual title at that URL: $($byUrl[0].Title)"}
+   Write-Warning $reason
+   $cache[$title]=@{Problem=$reason};continue
+  }
+  $list=$byTitle[0]
+  Write-Host "$title => $($list.RootFolder.ServerRelativeUrl)"
+  try{
+   $cache[$title]=@{List=$list;Artifacts=(Read-Terms $list 'PNSArtifactType');Domains=(Read-Terms $list 'PNSPrimaryDomain')}
+  }catch{$cache[$title]=@{Problem="Metadata lookup failed for $title - $($_.Exception.Message)"}}
+ }
+ if($Apply){
+  Copy-Item -LiteralPath $Manifest -Destination "$Manifest.$(Get-Date -Format yyyyMMddHHmmssfff).bak" -ErrorAction Stop
+  $book.Save()
+ }
+ $errors=0;$created=0;$existing=0
+ foreach($r in $todo){
+  $v=$r.Plan.values;$name=$v[3];$meta=$cache[$v[0]];$uploaded=$false
+  try{
+   if($meta.Problem){throw $meta.Problem}
+   if(!$meta.Artifacts[$v[4]] -or !$meta.Domains[$v[5]]){throw "Unresolved taxonomy row $($r.Index)"}
+   $folder=Get-Destination $meta.List $r.Plan
+   $found=$false
+   if($folder){
+    $ctx.Load($folder.Files);$ctx.ExecuteQuery()
+    $found=$name -in @($folder.Files | ForEach-Object {$_.Name})
+   }
+   if($found){$status='Skipped - existing file, metadata not changed';$existing++}
+   elseif(!$Apply){
+    $status=if($folder){"Preview - create file"}else{"Preview - create missing folders and file"}
+   }
+   else{
+    $owner=$caller
+    $email=if($r.Owner){$r.Owner}else{$DefaultOwner}
+    if($email){$owner=$ctx.Web.EnsureUser($email);$ctx.Load($owner);$ctx.ExecuteQuery()}
+    $info=[Microsoft.SharePoint.Client.FileCreationInformation]::new()
+    $info.Url=$name;$info.Overwrite=$false;$info.Content=[IO.File]::ReadAllBytes($r.Path)
+    $file=$folder.Files.Add($info);$ctx.Load($file);$ctx.ExecuteQuery();$uploaded=$true
+    $item=$file.ListItemAllFields;$ctx.Load($item);$ctx.ExecuteQuery()
+    $values=@{PNSLifecycle=$v[6];PNSStatus=$v[7];PNSAccessHandling=$v[8];PNSDocumentOwner=$owner.Id}
+    $null=Set-PnPListItem -List $meta.List.Id -Identity $item.Id -Values $values -Connection $conn -ErrorAction Stop
+    $terms=@{PNSArtifactType=$meta.Artifacts[$v[4]];PNSPrimaryDomain=$meta.Domains[$v[5]]}
+    foreach($key in $terms.Keys){
+     $null=Set-PnPTaxonomyFieldValue -ListItem $item -InternalFieldName $key -TermId $terms[$key].Id -Label $terms[$key].Name -Connection $conn -ErrorAction Stop
+    }
+    $check=Get-PnPListItem -List $meta.List.Id -Id $item.Id -Fields @('PNSArtifactType','PNSPrimaryDomain','PNSStatus','PNSLifecycle','PNSAccessHandling','PNSDocumentOwner') -Connection $conn
+    foreach($key in $terms.Keys){if($check[$key].TermGuid -ne [string]$terms[$key].Id){throw "Verification failed $key"}}
+    foreach($key in 'PNSStatus','PNSLifecycle','PNSAccessHandling'){if($check[$key] -ne $values[$key]){throw "Verification failed $key"}}
+    if($check['PNSDocumentOwner'].LookupId -ne $owner.Id){throw 'Owner verification failed'}
+    $status='Created - metadata verified';$created++
+   }
+  }catch{
+   $errors++
+   $stage=if($uploaded){'Uploaded - metadata incomplete or unverified'}else{'Failed'}
+   $status="$stage - $($_.Exception.Message)"
+  }
+  Write-Host "Row $($r.Index) | $($v[0]) / $($v[1]) / $($v[2]) / $name | $status"
+  if($Apply){$sheet.Cells[$r.Index,12].Value=$status;$book.Save()}
+ }
+ Write-Host "Created $created | Existing $existing | Errors $errors"
+ if($errors){Write-Warning 'Review failed rows above. Existing files were not replaced.';if($Apply){throw 'Completed with failed rows. See Provisioning Status.'}}
+}finally{
+ $book.Dispose()
+}
