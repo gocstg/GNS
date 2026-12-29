@@ -1,0 +1,131 @@
+# SPARK 0.8.9 | PNS taxonomy diagnostics | Read only
+# In PowerShell 7.4+, open the extracted SPARK directory beside Start-SPARK.ps1.
+# Paste this entire file into the console. It uses your existing $dev settings
+# if present, otherwise it prompts for site URL and Entra application client ID.
+# Do not enter a password or secret into the console. Sign in via the browser.
+# No site writes, field changes, tag updates or rebinding.
+# Set $showLocalIds to $true below to display IDs privately on your computer.
+# Only the final summary is intended for sharing.
+
+& {
+    $ErrorActionPreference = 'Stop'
+    $showLocalIds = $false
+    Import-Module PnP.PowerShell
+    Import-Module ImportExcel
+    $settings = Get-Variable -Name dev -ValueOnly -ErrorAction SilentlyContinue
+    $url = [string]$settings.SiteUrl
+    $client = [string]$settings.ClientId
+    if (!$url) { $url = Read-Host 'SharePoint site URL' }
+    if (!$client) { $client = Read-Host 'Entra application client ID' }
+    $url = $url.Trim().TrimEnd('/')
+    $client = $client.Trim()
+    if ($url -notmatch '^https://[^/]+/(sites|teams)/[^/?#]+$') { throw 'Enter the site root URL without a library or page path.' }
+
+    # Optional separate command to generate a fresh report if needed.
+    # .\Start-SPARK.ps1 -Mode Inspect -SiteUrl $url -ClientId $client
+    # A blocked preflight may still produce a usable Taxonomy bindings worksheet.
+    $names = @('PNSArtifactType','PNSPrimaryDomain')
+    $rows = @()
+    $reports = @(Get-ChildItem -Path ./Logs -Recurse -File -Filter Report.xlsx -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending)
+    foreach ($file in $reports) {
+        try {
+            $candidate = @(Import-Excel -Path $file.FullName -WorksheetName 'Taxonomy bindings' -ErrorAction Stop |
+                Where-Object { $_.Field -in $names })
+            if ($candidate.Count -eq 2 -and @($candidate.Field | Sort-Object -Unique).Count -eq 2) {
+                Write-Host "Latest matching report: $($file.FullName) ($($file.LastWriteTime))"
+                if ((Read-Host 'Is this report for the same site and run you want to compare? Y/N') -eq 'Y') {
+                    $rows = $candidate
+                }
+                break
+            }
+        } catch { Write-Warning "Skipped unreadable report: $($file.FullName)" }
+    }
+    if (!$rows.Count) { Write-Warning 'No confirmed report. Live comparisons will still run.' }
+
+    $conn = Connect-PnPOnline -Url $url -ClientId $client -Interactive -ReturnConnection
+    $web = Get-PnPWeb -Includes Url -Connection $conn
+    if ($web.Url.TrimEnd('/') -ne $url) { throw 'Connected site differs from requested site.' }
+    $ctx = Get-PnPContext -Connection $conn
+    $null = Get-PnPField -Identity Title -Connection $conn -ErrorAction Stop
+    function Normalize-Guid($value) {
+        $id = [guid]::Empty
+        if ([guid]::TryParse([string]$value,[ref]$id) -and $id -ne [guid]::Empty) { return $id.ToString('D') }
+    }
+    function Compare-Ids($left,$right) {
+        $a = Normalize-Guid $left
+        $b = Normalize-Guid $right
+        if (!$a -or !$b) { return 'Unknown' }
+        if ($a -eq $b) { return 'Yes' }
+        return 'No'
+    }
+    $sets = @()
+    try {
+        $group = Get-PnPSiteCollectionTermStore -Connection $conn -ErrorAction Stop
+        if (!$group) { throw 'No site collection term group returned.' }
+        $collection = $group.TermSets
+        $group.Context.Load($collection)
+        $group.Context.ExecuteQuery()
+        $sets = @($collection | ForEach-Object { [pscustomobject]@{Name=$_.Name;Id=$_.Id} })
+    } catch { Write-Warning "Local term sets unavailable: $($_.Exception.Message)" }
+
+    $summary = foreach ($name in $names) {
+        $row = $rows | Where-Object Field -eq $name
+        $setName = if ($row.ExpectedName) { $row.ExpectedName } elseif ($name -eq 'PNSArtifactType') { 'Artifact Type' } else { 'Primary Domain' }
+        $found = @($sets | Where-Object { $_.Name.Trim() -eq $setName.Trim() })
+        $live = if ($found.Count -eq 1) { $found[0].Id } else { $null }
+        $fieldId = $null
+        $typedId = $null
+        $props = @{}
+        try {
+            $field = Get-PnPField -Identity $name -Includes Id,InternalName,SchemaXml,TypeAsString -Connection $conn -ErrorAction Stop
+            if (!$field -or $field.InternalName -ne $name -or $field.TypeAsString -notlike 'TaxonomyFieldType*') {
+                throw 'Expected taxonomy site column not found.'
+            }
+            $fieldId = $field.Id
+            [xml]$xml = $field.SchemaXml
+            foreach ($node in $xml.SelectNodes("//*[local-name()='Property']")) {
+                $key = $node.SelectSingleNode("*[local-name()='Name']").InnerText
+                $val = $node.SelectSingleNode("*[local-name()='Value']").InnerText
+                if ($key -in 'TermSetId','SspId','AnchorId','TextField') { $props[$key] = $val }
+            }
+            foreach ($key in 'TermSetId','SspId','AnchorId','TextField') {
+                if (!$props[$key]) { $props[$key] = $xml.DocumentElement.GetAttribute($key) }
+            }
+        } catch { Write-Warning "$name XML lookup: $($_.Exception.Message)" }
+        if ($fieldId) {
+            try {
+                $raw = $ctx.Web.Fields.GetById([guid]$fieldId)
+                $typed = $ctx.CastTo[Microsoft.SharePoint.Client.Taxonomy.TaxonomyField]($raw)
+                $ctx.Load($typed)
+                $ctx.ExecuteQuery()
+                if ($typed.InternalName -ne $name -or $typed.Id -ne $fieldId) { throw 'Field identity mismatch.' }
+                $typedId = $typed.TermSetId
+            } catch { Write-Warning "$name typed lookup: $($_.Exception.Message)" }
+        }
+        if ($showLocalIds) {
+            [pscustomobject]@{
+                Field=$name; FieldId=$fieldId; XMLTermSetId=$props.TermSetId
+                SspId=$props.SspId; AnchorId=$props.AnchorId; TextField=$props.TextField
+                TypedTermSetId=$typedId; LiveExpectedId=$live
+                ReportCurrentId=$row.CurrentSetId; ReportExpectedId=$row.ExpectedSetId
+            } | Format-List | Out-Host
+        }
+        [pscustomobject]@{
+            Field = $name
+            ReportResult = $(if ($row) { $row.Result } else { 'Unavailable' })
+            XMLStatus = $(if (!$props.TermSetId) { 'Missing' } elseif (Normalize-Guid $props.TermSetId) { 'Present' } else { 'Empty or invalid' })
+            MatchingLocalSets = $(if ($sets.Count) { $found.Count } else { 'Unknown' })
+            XMLMatchesReportCurrent = Compare-Ids $props.TermSetId $row.CurrentSetId
+            XMLMatchesReportExpected = Compare-Ids $props.TermSetId $row.ExpectedSetId
+            XMLMatchesTypedField = Compare-Ids $props.TermSetId $typedId
+            XMLMatchesLiveExpected = Compare-Ids $props.TermSetId $live
+            TypedMatchesLiveExpected = Compare-Ids $typedId $live
+            LiveExpectedMatchesReport = Compare-Ids $live $row.ExpectedSetId
+            ReportCurrentMatchesFieldId = Compare-Ids $row.CurrentSetId $fieldId
+            ReportCurrentMatchesTextField = Compare-Ids $row.CurrentSetId $props.TextField
+        }
+    }
+    Write-Host 'SHAREABLE SUMMARY - Unknown means a comparison could not be made.' -ForegroundColor Cyan
+    $summary | Format-List | Out-Host
+}
