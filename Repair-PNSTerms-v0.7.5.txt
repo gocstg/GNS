@@ -1,0 +1,183 @@
+#requires -Version 7.4
+[CmdletBinding()]
+param([string]$SiteUrl,[string]$ClientId,[switch]$AllFolders,[switch]$Apply,
+ [string]$ConfirmSiteUrl,[int]$OnlyRow,[switch]$ValidateOnly,
+ [string]$OutputDirectory,
+ [string]$Manifest=(Join-Path $PSScriptRoot 'PNS-Test-Document-Manifest.xlsx'))
+$ErrorActionPreference='Stop'
+Import-Module ImportExcel
+$plan=Get-Content (Join-Path $PSScriptRoot 'Plan.json') -Raw | ConvertFrom-Json
+$lookup=@{}
+foreach($p in $plan.rows){$lookup[$p.values[3]]=$p}
+Write-Host 'PNS 0.7.5 - existing test documents only. Blank managed metadata only.'
+function Find-TestItem($list,$p){
+ $parts=@($list.RootFolder.ServerRelativeUrl.TrimEnd('/'),$p.values[1])
+ if($p.values[2]){$parts+=$p.values[2]}
+ $parts+=$p.values[3]
+ $url=$parts -join '/'
+ $file=$ctx.Web.GetFileByServerRelativePath([Microsoft.SharePoint.Client.ResourcePath]::FromDecodedUrl($url))
+ $ctx.Load($file);$ctx.ExecuteQuery()
+ if(!$file.Exists){throw "Missing file $url"}
+ $item=$file.ListItemAllFields
+ $ctx.Load($item);$ctx.ExecuteQuery()
+ if($item['FileRef'] -ne $url){throw "Unexpected file location $url"}
+ return $item
+}
+function Save-TestTerms($item,$changes,$meta){
+ $work=@()
+ foreach($key in $changes.Keys){
+  $term=$changes[$key]
+  $value=[Microsoft.SharePoint.Client.Taxonomy.TaxonomyFieldValue]::new()
+  $value.Label=$term.Name
+  $value.TermGuid=[string]$term.Id
+  $value.WssId=-1
+  $work+=@{Field=$meta.Fields[$key];Value=$value}
+ }
+ foreach($entry in $work){$entry.Field.SetFieldValueByValue($item,$entry.Value)}
+ $item.Update()
+ $ctx.ExecuteQuery()
+}
+function Read-Terms($list,$fieldName){
+ $raw=$list.Fields.GetByInternalNameOrTitle($fieldName)
+ $field=$ctx.CastTo[Microsoft.SharePoint.Client.Taxonomy.TaxonomyField]($raw)
+ $ctx.Load($field);$ctx.ExecuteQuery()
+ if($field.AllowMultipleValues -or $field.TermSetId -eq [guid]::Empty){throw "Expected a single-value term field: $fieldName"}
+ $fields[$fieldName]=$field
+ $guid=$field.TermSetId
+ $session=[Microsoft.SharePoint.Client.Taxonomy.TaxonomySession]::GetTaxonomySession($ctx)
+ $store=$session.TermStores.GetById($field.SspId)
+ $terms=$store.GetTermSet([guid]$guid).GetAllTerms()
+ $ctx.Load($terms);$ctx.ExecuteQuery()
+ $map=@{}
+ foreach($term in $terms){
+  if($term.IsDeprecated){continue}
+  $label=($term.Name -replace '＆','&' -replace '／','/').Trim()
+  if($map.ContainsKey($label)){throw "Duplicate term $label"}
+  $map[$label]=$term
+ }
+ return $map
+}
+$source=(Resolve-Path -LiteralPath $Manifest).Path
+$token="PNS-TermRepair-$(Get-Date -Format yyyyMMdd-HHmmss)-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+$tempDir=[IO.Path]::GetTempPath()
+$working=Join-Path $tempDir "$token-input.xlsx"
+$book=$null
+try{
+ [IO.File]::Copy($source,$working)
+ [IO.File]::SetAttributes($working,[IO.FileAttributes]::Normal)
+ $book=Open-ExcelPackage -Path $working
+ $sheet=$book.Workbook.Worksheets['Test Documents']
+ if(!$sheet -or $sheet.Dimension.End.Row -ne 90){throw 'Expected the 89-row v0.7.0 manifest.'}
+ foreach($j in 1..12){if($sheet.Cells[1,$j].Text -cne $plan.headers[$j-1]){throw "Wrong header in column $j"}}
+ $seen=@{};$todo=@()
+ foreach($i in 2..90){
+  $name=$sheet.Cells[$i,4].Text
+  $p=$lookup[$name]
+  if(!$p -or $seen[$name]){throw "Invalid or duplicate filename at row $i"}
+  $seen[$name]=$true
+  foreach($j in 1..9){if($sheet.Cells[$i,$j].Text -cne [string]$p.values[$j-1]){throw "Plan mismatch at row $i column $j"}}
+  $path=Join-Path $PSScriptRoot "Documents/$name"
+
+  $choice=$sheet.Cells[$i,11].Text.Trim()
+  if($choice -notin @('','Yes','No')){throw "Invalid decision row $i"}
+  if($OnlyRow -and $i -ne $OnlyRow){continue}
+  if($choice -eq 'Yes' -or ($AllFolders -and !$choice)){
+   $todo+=[pscustomobject]@{Index=$i;Plan=$p;Owner=$sheet.Cells[$i,10].Text.Trim();Path=$path}
+  }
+ }
+ Write-Host "Validated 89 rows. Selected $($todo.Count)."
+ if($ValidateOnly -or !$todo.Count){return}
+ if($SiteUrl -notmatch '^https://[a-zA-Z0-9-]+\.sharepoint\.com/(sites|teams)/[\w-]+/?$' -or !$ClientId){throw 'Specify the DEV SiteUrl and ClientId.'}
+ if($Apply -and (!$ConfirmSiteUrl -or $ConfirmSiteUrl.TrimEnd('/') -ne $SiteUrl.TrimEnd('/'))){throw 'Supply matching -ConfirmSiteUrl to apply.'}
+ Import-Module PnP.PowerShell
+ $conn=Connect-PnPOnline -Url $SiteUrl -ClientId $ClientId -Interactive -ReturnConnection
+ $ctx=Get-PnPContext -Connection $conn
+ $caller=$ctx.Web.CurrentUser;$ctx.Load($caller);$ctx.Load($ctx.Web);$ctx.ExecuteQuery()
+ if($ctx.Web.Url.TrimEnd('/') -ne $SiteUrl.TrimEnd('/')){throw 'Connected URL mismatch'}
+ $cache=@{}
+ $libraries=@(Get-PnPList -Includes RootFolder,BaseTemplate,Hidden -Connection $conn -ErrorAction Stop | Where-Object {$_.BaseTemplate -eq 101 -and !$_.Hidden})
+ foreach($r in $todo){
+  $p=$r.Plan;$title=$p.values[0]
+  if($cache.ContainsKey($title)){continue}
+  $byTitle=@($libraries | Where-Object {$_.Title -eq $title})
+  $byUrl=@($libraries | Where-Object {($_.RootFolder.ServerRelativeUrl.TrimEnd('/') -split '/')[-1] -eq $p.segment})
+  if($byTitle.Count -ne 1 -or ($byUrl.Count -and ($byUrl.Count -ne 1 -or $byUrl[0].Id -ne $byTitle[0].Id))){
+   $reason="Library missing, inaccessible or ambiguous: $title (expected URL segment $($p.segment))"
+   if($byUrl.Count){$reason+=". Actual title at that URL: $($byUrl[0].Title)"}
+   Write-Warning $reason
+   $cache[$title]=@{Problem=$reason};continue
+  }
+  $list=$byTitle[0]
+  Write-Host "$title => $($list.RootFolder.ServerRelativeUrl)"
+  try{
+   $fields=@{}; $cache[$title]=@{List=$list;Fields=$fields;Artifacts=(Read-Terms $list 'PNSArtifactType');Domains=(Read-Terms $list 'PNSPrimaryDomain')}
+  }catch{$cache[$title]=@{Problem="Metadata lookup failed for $title - $($_.Exception.Message)"}}
+ }
+ if($Apply){
+  if(!$OutputDirectory){$OutputDirectory=Split-Path $source}
+  $csv=$null
+  foreach($dir in @($OutputDirectory,$tempDir)){
+   try{
+    $dir=[IO.Directory]::CreateDirectory($dir).FullName
+    $candidate=Join-Path $dir "$token.csv"
+    '"Row","Library","Level 1","Level 2","Testfilename","Provisioning Status"' | Set-Content -LiteralPath $candidate -Encoding utf8BOM -ErrorAction Stop
+    $csv=$candidate
+    break
+   }catch{Write-Warning "Cannot write results to $dir - $($_.Exception.GetBaseException().Message)"}
+  }
+  if(!$csv){throw 'No writable results directory. Supply -OutputDirectory. No changes attempted.'}
+  Write-Host "Live CSV: $csv"
+ }
+ $errors=0;$fixed=0;$matched=0;$planned=0;$conflicts=0
+ foreach($r in $todo){
+  $v=$r.Plan.values;$name=$v[3];$meta=$cache[$v[0]];$phase='Resolve library and terms'
+  try{
+   if($meta.Problem){throw $meta.Problem}
+   if(!$meta.Artifacts[$v[4]] -or !$meta.Domains[$v[5]]){throw "Unresolved taxonomy row $($r.Index)"}
+   $phase='Read file'
+   $item=Find-TestItem $meta.List $r.Plan
+   $terms=@{PNSArtifactType=$meta.Artifacts[$v[4]];PNSPrimaryDomain=$meta.Domains[$v[5]]}
+   $changes=@{};$diff=@()
+   foreach($key in $terms.Keys){
+    $current=$item[$key]
+    if($null -eq $current -or [string]::IsNullOrWhiteSpace([string]$current)){$changes[$key]=$terms[$key]}
+    elseif($current.TermGuid -ne [string]$terms[$key].Id){$diff+="$key currently $($current.Label), expected $($terms[$key].Name)"}
+   }
+   $detail=($changes.Keys | ForEach-Object {"$_ = $($changes[$_].Name)"}) -join '; '
+   if($diff.Count){$status="Conflict - row unchanged: $($diff -join '; ')";$conflicts++}
+   elseif(!$changes.Count){$status='Both terms already match';$matched++}
+   elseif(!$Apply){$status="Preview - fill $detail";$planned++}
+   else{
+    $phase="Write $detail"
+    Save-TestTerms $item $changes $meta
+    $phase='Verify saved terms'
+    $check=Get-PnPListItem -List $meta.List.Id -Id $item.Id -Fields @('PNSArtifactType','PNSPrimaryDomain') -Connection $conn -ErrorAction Stop
+    foreach($key in $terms.Keys){if($check[$key].TermGuid -ne [string]$terms[$key].Id){throw "Verification failed $key"}}
+    $status="Repaired and verified - $detail";$fixed++
+   }
+  }catch{
+   $errors++
+   $status="Failed at $phase - $($_.Exception.GetBaseException().Message)"
+  }
+  Write-Host "Row $($r.Index) | $($v[0]) / $($v[1]) / $($v[2]) / $name | $status"
+  if($Apply){
+   $record=[pscustomobject]@{Row=$r.Index;Library=$v[0];'Level 1'=$v[1];'Level 2'=$v[2];Testfilename=$name;'Provisioning Status'=$status}
+   $record | Export-Csv -LiteralPath $csv -Append -NoTypeInformation -Encoding utf8BOM -ErrorAction Stop
+   $sheet.Cells[$r.Index,12].Value=$status
+  }
+ }
+ if($Apply){
+  $xlsx=[IO.Path]::ChangeExtension($csv,'.xlsx')
+  try{
+   $bytes=$book.GetAsByteArray()
+   [IO.File]::WriteAllBytes($xlsx,$bytes)
+   Write-Host "Excel results: $xlsx"
+  }catch{Write-Warning "Excel export failed: $($_.Exception.GetBaseException().Message). Row results are in $csv"}
+  Write-Host "CSV results: $csv"
+ }
+ Write-Host "Already correct $matched | Planned $planned | Repaired $fixed | Conflicts $conflicts | Errors $errors"
+ if($errors){Write-Warning 'Review failed rows above. Existing files were not replaced.';if($Apply){throw 'Completed with failed rows. See the results CSV.'}}
+}finally{
+ if($book){$book.Dispose()}
+ Remove-Item -LiteralPath $working -Force -ErrorAction SilentlyContinue
+}
